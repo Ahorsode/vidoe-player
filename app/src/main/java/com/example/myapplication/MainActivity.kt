@@ -11,9 +11,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.annotation.OptIn
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -23,8 +24,11 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.VolumeOff
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material.icons.filled.ZoomOut
@@ -34,11 +38,16 @@ import kotlin.OptIn as KotlinOptIn
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
@@ -279,32 +288,67 @@ fun VideoGridItem(video: VideoItem, onClick: () -> Unit) {
 @Composable
 fun VideoPagerScreen(videos: List<VideoItem>, startIndex: Int, onBack: () -> Unit) {
     val pagerState = rememberPagerState(initialPage = startIndex, pageCount = { videos.size })
+    val coroutineScope = rememberCoroutineScope()
+    var autoScrollEnabled by remember { mutableStateOf(true) }
+    var isPagingEnabled by remember { mutableStateOf(true) }
 
     Box(modifier = Modifier.fillMaxSize().background(Color.Black)) {
         VerticalPager(
             state = pagerState,
             modifier = Modifier.fillMaxSize(),
-            beyondViewportPageCount = 1
+            beyondViewportPageCount = 1,
+            userScrollEnabled = isPagingEnabled
         ) { page ->
             VideoPlayerItem(
                 video = videos[page],
-                isCurrentPage = pagerState.currentPage == page
+                isCurrentPage = pagerState.currentPage == page,
+                onVideoEnded = {
+                    if (autoScrollEnabled && page < videos.size - 1) {
+                        coroutineScope.launch {
+                            pagerState.animateScrollToPage(page + 1)
+                        }
+                    }
+                },
+                onScaleChanged = { scale ->
+                    if (pagerState.currentPage == page) {
+                        isPagingEnabled = scale <= 1f
+                    }
+                }
             )
         }
 
-        // Back button overlay
-        IconButton(
-            onClick = onBack,
+        // Overlays
+        Column(
             modifier = Modifier
+                .align(Alignment.TopStart)
                 .statusBarsPadding()
                 .padding(16.dp)
-                .align(Alignment.TopStart)
-                .background(Color.Black.copy(alpha = 0.3f), shape = CircleShape)
         ) {
-            Icon(
-                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                contentDescription = "Back",
-                tint = Color.White
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .background(Color.Black.copy(alpha = 0.3f), shape = CircleShape)
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                    contentDescription = "Back",
+                    tint = Color.White
+                )
+            }
+            
+            Spacer(modifier = Modifier.height(8.dp))
+            
+            // Auto-scroll toggle
+            FilterChip(
+                selected = autoScrollEnabled,
+                onClick = { autoScrollEnabled = !autoScrollEnabled },
+                label = { Text("Auto-scroll", color = Color.White, fontSize = 10.sp) },
+                colors = FilterChipDefaults.filterChipColors(
+                    selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+                    containerColor = Color.Black.copy(alpha = 0.3f)
+                ),
+                border = null,
+                modifier = Modifier.height(32.dp)
             )
         }
     }
@@ -312,18 +356,57 @@ fun VideoPagerScreen(videos: List<VideoItem>, startIndex: Int, onBack: () -> Uni
 
 @AndroidXOptIn(UnstableApi::class)
 @Composable
-fun VideoPlayerItem(video: VideoItem, isCurrentPage: Boolean) {
+fun VideoPlayerItem(
+    video: VideoItem,
+    isCurrentPage: Boolean,
+    onVideoEnded: () -> Unit,
+    onScaleChanged: (Float) -> Unit
+) {
     val context = LocalContext.current
     var isPlaying by remember { mutableStateOf(true) }
+    var isMuted by remember { mutableStateOf(false) }
     var currentPosition by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(video.duration.toLong()) }
     var resizeMode by remember { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
     var sliderPosition by remember { mutableStateOf<Float?>(null) }
+    var isUiVisible by remember { mutableStateOf(true) }
+    var lastInteractionTime by remember { mutableLongStateOf(System.currentTimeMillis()) }
     
+    // Auto-hide UI after 3 seconds of inactivity
+    LaunchedEffect(isUiVisible, isPlaying, lastInteractionTime) {
+        if (isUiVisible && isPlaying) {
+            delay(3000)
+            isUiVisible = false
+        }
+    }
+    
+    // Zoom/Pan State
+    var scale by remember { mutableStateOf(1f) }
+    var offset by remember { mutableStateOf(androidx.compose.ui.geometry.Offset.Zero) }
+
+    LaunchedEffect(scale) {
+        onScaleChanged(scale)
+    }
+
     val exoPlayer = remember {
         ExoPlayer.Builder(context).build().apply {
-            repeatMode = Player.REPEAT_MODE_ONE
+            repeatMode = Player.REPEAT_MODE_OFF
         }
+    }
+
+    // Listener for auto-scroll
+    val listener = remember {
+        object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED) {
+                    onVideoEnded()
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(exoPlayer) {
+        exoPlayer.addListener(listener)
     }
 
     LaunchedEffect(video.videoUrl) {
@@ -347,15 +430,47 @@ fun VideoPlayerItem(video: VideoItem, isCurrentPage: Boolean) {
         }
     }
 
+    LaunchedEffect(isMuted) {
+        exoPlayer.volume = if (isMuted) 0f else 1f
+    }
+
     DisposableEffect(Unit) {
         onDispose {
+            exoPlayer.removeListener(listener)
             exoPlayer.release()
         }
     }
 
     Box(modifier = Modifier
         .fillMaxSize()
-        .clickable { isPlaying = !isPlaying }
+        .pointerInput(Unit) {
+            detectTapGestures(
+                onTap = {
+                    isUiVisible = !isUiVisible
+                    lastInteractionTime = System.currentTimeMillis()
+                },
+                onDoubleTap = {
+                    if (scale > 1f) {
+                        scale = 1f
+                        offset = androidx.compose.ui.geometry.Offset.Zero
+                    } else {
+                        scale = 2.5f
+                    }
+                    lastInteractionTime = System.currentTimeMillis()
+                }
+            )
+        }
+        .pointerInput(Unit) {
+            detectTransformGestures { _, pan, zoom, _ ->
+                scale = (scale * zoom).coerceIn(1f, 5f)
+                if (scale > 1f) {
+                    offset += pan
+                } else {
+                    offset = androidx.compose.ui.geometry.Offset.Zero
+                }
+                lastInteractionTime = System.currentTimeMillis()
+            }
+        }
     ) {
         AndroidView(
             factory = { ctx ->
@@ -363,95 +478,189 @@ fun VideoPlayerItem(video: VideoItem, isCurrentPage: Boolean) {
                     player = exoPlayer
                     useController = false
                     this.resizeMode = resizeMode
+                    keepScreenOn = true
                 }
             },
             update = { view ->
                 view.resizeMode = resizeMode
             },
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer(
+                    scaleX = scale,
+                    scaleY = scale,
+                    translationX = offset.x,
+                    translationY = offset.y
+                )
         )
 
-        // Aspect Ratio Toggle
-        IconButton(
-            onClick = {
-                resizeMode = if (resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT) {
-                    AspectRatioFrameLayout.RESIZE_MODE_ZOOM
-                } else {
-                    AspectRatioFrameLayout.RESIZE_MODE_FIT
-                }
-            },
-            modifier = Modifier
-                .statusBarsPadding()
-                .padding(16.dp)
-                .align(Alignment.TopEnd)
-                .background(Color.Black.copy(alpha = 0.3f), shape = CircleShape)
-        ) {
-            Icon(
-                imageVector = if (resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT)
-                    Icons.Default.Fullscreen else Icons.Default.FullscreenExit,
-                contentDescription = "Toggle Resize Mode",
-                tint = Color.White
-            )
-        }
-
-        if (!isPlaying) {
-            Icon(
-                imageVector = Icons.Default.PlayArrow,
-                contentDescription = "Paused",
-                tint = Color.White.copy(alpha = 0.5f),
+        // Center Play/Pause indication
+        if (!isPlaying && isUiVisible) {
+            Box(
                 modifier = Modifier
                     .size(80.dp)
+                    .background(Color.Black.copy(alpha = 0.4f), CircleShape)
                     .align(Alignment.Center)
-            )
+                    .clickable { isPlaying = true }
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PlayArrow,
+                    contentDescription = "Play",
+                    tint = Color.White,
+                    modifier = Modifier.size(48.dp).align(Alignment.Center)
+                )
+            }
         }
-        
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomStart)
-                .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.3f))
-                .padding(16.dp)
-                .navigationBarsPadding()
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.Bottom
+
+        // UI Overlays
+        if (isUiVisible) {
+            // Top End Buttons
+            Column(
+                modifier = Modifier
+                    .statusBarsPadding()
+                    .padding(16.dp)
+                    .align(Alignment.TopEnd),
+                horizontalAlignment = Alignment.End
+            ) {
+                IconButton(
+                    onClick = {
+                        isPlaying = !isPlaying
+                        lastInteractionTime = System.currentTimeMillis()
+                    },
+                    modifier = Modifier
+                        .background(Color.Black.copy(alpha = 0.3f), shape = CircleShape)
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause" else "Play",
+                        tint = Color.White
+                    )
+                }
+                
+                Spacer(modifier = Modifier.height(8.dp))
+
+                IconButton(
+                    onClick = {
+                        resizeMode = if (resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT) {
+                            AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                        } else {
+                            AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        }
+                        lastInteractionTime = System.currentTimeMillis()
+                    },
+                    modifier = Modifier
+                        .background(Color.Black.copy(alpha = 0.3f), shape = CircleShape)
+                ) {
+                    Icon(
+                        imageVector = if (resizeMode == AspectRatioFrameLayout.RESIZE_MODE_FIT)
+                            Icons.Default.Fullscreen else Icons.Default.FullscreenExit,
+                        contentDescription = "Toggle Resize Mode",
+                        tint = Color.White
+                    )
+                }
+                
+                Spacer(modifier = Modifier.height(8.dp))
+
+                IconButton(
+                    onClick = { 
+                        isMuted = !isMuted
+                        lastInteractionTime = System.currentTimeMillis()
+                    },
+                    modifier = Modifier
+                        .background(Color.Black.copy(alpha = 0.3f), shape = CircleShape)
+                ) {
+                    Icon(
+                        imageVector = if (isMuted) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                        contentDescription = "Mute",
+                        tint = Color.White
+                    )
+                }
+
+                if (scale > 1f) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    IconButton(
+                        onClick = { 
+                            scale = 1f
+                            offset = androidx.compose.ui.geometry.Offset.Zero
+                            lastInteractionTime = System.currentTimeMillis()
+                        },
+                        modifier = Modifier
+                            .background(Color.Black.copy(alpha = 0.3f), shape = CircleShape)
+                    ) {
+                        Icon(Icons.Default.ZoomOut, "Reset Zoom", tint = Color.White)
+                    }
+                }
+            }
+
+            // Bottom Controls
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .fillMaxWidth()
+                    .background(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.7f))
+                        )
+                    )
+                    .padding(16.dp)
+                    .navigationBarsPadding()
             ) {
                 Text(
                     text = video.title,
                     color = Color.White,
-                    style = MaterialTheme.typography.bodyLarge,
-                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                    modifier = Modifier.padding(horizontal = 8.dp),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Text(
-                    text = "${formatTime(sliderPosition?.toLong() ?: currentPosition, duration)} / ${formatTime(duration, duration)}",
-                    color = Color.White,
-                    style = MaterialTheme.typography.labelMedium,
-                    modifier = Modifier.padding(start = 8.dp)
-                )
+                
+                Spacer(modifier = Modifier.height(8.dp))
+                
+                // Redesigned Progress Bar
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = formatTime(sliderPosition?.toLong() ?: currentPosition, duration),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.width(45.dp)
+                    )
+                    
+                    Slider(
+                        value = sliderPosition ?: currentPosition.toFloat(),
+                        onValueChange = { 
+                            sliderPosition = it
+                            lastInteractionTime = System.currentTimeMillis()
+                        },
+                        onValueChangeFinished = {
+                            sliderPosition?.let {
+                                exoPlayer.seekTo(it.toLong())
+                                currentPosition = it.toLong()
+                            }
+                            sliderPosition = null
+                            lastInteractionTime = System.currentTimeMillis()
+                        },
+                        valueRange = 0f..duration.toFloat().coerceAtLeast(1f),
+                        modifier = Modifier.weight(1f).height(24.dp),
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color.White,
+                            activeTrackColor = MaterialTheme.colorScheme.primary,
+                            inactiveTrackColor = Color.White.copy(alpha = 0.2f),
+                            activeTickColor = Color.Transparent,
+                            inactiveTickColor = Color.Transparent
+                        )
+                    )
+                    
+                    Text(
+                        text = formatTime(duration, duration),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                        modifier = Modifier.width(45.dp).padding(start = 4.dp)
+                    )
+                }
             }
-            
-            Slider(
-                value = sliderPosition ?: currentPosition.toFloat(),
-                onValueChange = { sliderPosition = it },
-                onValueChangeFinished = {
-                    sliderPosition?.let {
-                        exoPlayer.seekTo(it.toLong())
-                        currentPosition = it.toLong()
-                    }
-                    sliderPosition = null
-                },
-                valueRange = 0f..duration.toFloat().coerceAtLeast(1f),
-                modifier = Modifier.fillMaxWidth(),
-                colors = SliderDefaults.colors(
-                    thumbColor = Color.White,
-                    activeTrackColor = Color.White,
-                    inactiveTrackColor = Color.White.copy(alpha = 0.3f)
-                )
-            )
         }
     }
 }
